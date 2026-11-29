@@ -1384,6 +1384,7 @@ const HELP = {
           "Click `choose video to upload` to add a file from your computer, or pick one from the dropdown (use the arrows to flip through).",
           "Or drag a video file from your computer and drop it on the node: it is uploaded and loaded into this node.",
           "Wire `video_frames` into an image or video node. To rebuild a video later, send `video_frames` and `audio` straight into Save Mp4 Pixaroma.",
+          "Need the clip as a whole video, not frames? Use the top `video` output (ComfyUI's own video type) with Save Mp4 Pixaroma, Save Video or Trim Video. If `video_frames` is not wired anywhere, no frames are decoded and the node loads almost instantly.",
           "The clip plays in the preview as soon as it is selected, no need to run first.",
         ],
       },

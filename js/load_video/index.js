@@ -128,7 +128,7 @@ function refreshBar(node) {
 // ── the size band ───────────────────────────────────────────────────────────
 // Placement, the CSS and the measurements behind them live in
 // js/shared/slot_band.mjs. This node only decides WHAT it says and WHEN.
-// index 0 = the video_frames output, the top dot.
+// index 0 = the top output dot (the `video` output since it moved first).
 const BAND_OPTS = { side: "left", slot: "output", index: 0 };
 
 function getBand(node) {
@@ -297,6 +297,51 @@ function draggingVideo(e) {
 // (and the button then gets the preview's ""). A real save holds a boolean
 // there; anything else = an old save. A named save (newer ComfyUI) is read by
 // name first.
+// ── output order migration ──────────────────────────────────────────────────
+// The outputs are now: video, video_frames, audio, frame_count, fps, width,
+// height, duration. A workflow saved earlier has them in another order (no
+// `video` at all, or `video` last), and LiteGraph restores BOTH the saved output
+// list and every wire by slot INDEX - so without this the canvas would look
+// right while the prompt asked the server for the wrong slot (frames arriving
+// where a VIDEO was expected). Each saved output is matched to the current one
+// with the same NAME, its wires are re-pointed to that slot, and the list is
+// rebuilt in the current order. Already in order = nothing touched.
+const OUTPUT_ORDER = ["video", "video_frames", "audio", "frame_count", "fps",
+  "width", "height", "duration"];
+const OUTPUT_TYPES = { video: "VIDEO", video_frames: "IMAGE", audio: "AUDIO",
+  frame_count: "INT", fps: "FLOAT", width: "INT", height: "INT", duration: "FLOAT" };
+
+function getLink(graph, id) {
+  const links = graph?.links;
+  if (!links) return null;
+  return typeof links.get === "function" ? links.get(id) : links[id];
+}
+
+function migrateOutputOrder(node) {
+  const outs = node.outputs;
+  if (!Array.isArray(outs) || !outs.length) return;
+  const names = outs.map((o) => o?.name);
+  if (names.length === OUTPUT_ORDER.length &&
+      names.every((n, i) => n === OUTPUT_ORDER[i])) return;
+  // Only re-order what we recognise; an unknown output name means someone
+  // else's layout - leave it alone rather than guess.
+  if (!names.every((n) => OUTPUT_ORDER.includes(n))) return;
+
+  const byName = {};
+  outs.forEach((o) => { byName[o.name] = o; });
+  const rebuilt = OUTPUT_ORDER.map((name) =>
+    byName[name] || { name, type: OUTPUT_TYPES[name], links: null });
+  rebuilt.forEach((o, slot) => {
+    if (o.slot_index !== undefined) o.slot_index = slot;
+    for (const id of o.links || []) {
+      const link = getLink(node.graph, id);
+      if (link) link.origin_slot = slot;
+    }
+  });
+  node.outputs = rebuilt;
+  node.setDirtyCanvas?.(true, true);
+}
+
 const AFTER_SKIP = "max_frames_after_skip";
 const AFTER_SKIP_SLOT = 6;
 function migrateAfterSkip(node, info) {
@@ -360,7 +405,7 @@ app.registerExtension({
       });
 
       // The source clip's size, on the LEFT of the slot band - this node's dead
-      // space is that side, because all seven dots are outputs on the right.
+      // space is that side, because all eight dots are outputs on the right.
       // It describes the clip in the player, which is deliberately the SOURCE
       // (pattern #6), so the two always agree.
       const band = createSlotBand(wrap, "left");
@@ -598,6 +643,11 @@ app.registerExtension({
       const r = onConfigure?.apply(this, arguments);
       const node = this;
       migrateAfterSkip(this, info);
+      try {
+        migrateOutputOrder(this);
+      } catch (e) {
+        console.warn("[Load Video] output order migration failed", e);
+      }
       // The DOM widget + restored combo value are in place by the next tick.
       queueMicrotask(() => restorePreview(node));
       return r;
@@ -645,3 +695,60 @@ app.registerExtension({
 // The colour option: a right-click "Load Video settings" entry, the gear in the
 // selection toolbar, and the shared colour panel behind both.
 registerNodeAccent("PixaromaLoadVideo", { title: "Load Video" });
+
+// ── Which outputs are used -> the hidden PixWiredOutputs input ───────────────
+// Load Video decodes every frame for video_frames, which is most of its run time
+// (~8 s for 25 s of 1080p). When nothing uses video_frames - only the `video`
+// output (and maybe audio / the info outputs) - Python can skip decoding
+// entirely. It cannot see the graph, so we tell it, as Save Mp4 does for its
+// Civitai flag: a hidden input written into the prompt at Run time.
+//
+// Worked out from the FINAL prompt, not from the canvas: bypassed and muted
+// nodes, reroutes, Set/Get and subgraphs are already resolved there, so a slot
+// counts as used exactly when a node the server will run reads it.
+//
+// Being a prompt input, the value is part of ComfyUI's cache key: wire
+// video_frames later and the node runs again (with frames) instead of handing
+// out a cached result that has none. A prompt without it (API scripts) gets the
+// old behaviour, everything decoded.
+function injectWiredOutputs(result) {
+  const out = result?.output;
+  if (!out) return;
+  const used = {};
+  for (const id in out) {
+    if (out[id]?.class_type === "PixaromaLoadVideo") used[id] = new Set();
+  }
+  if (!Object.keys(used).length) return;
+  for (const id in out) {
+    const inputs = out[id]?.inputs;
+    if (!inputs) continue;
+    for (const key in inputs) {
+      const v = inputs[key];
+      // A link in the API prompt is [sourceNodeId, outputSlot].
+      if (Array.isArray(v) && v.length === 2 && typeof v[1] === "number") {
+        const src = String(v[0]);
+        if (src in used) used[src].add(v[1]);
+      }
+    }
+  }
+  for (const id in used) {
+    const entry = out[id];
+    if (!entry.inputs) entry.inputs = {};
+    entry.inputs.PixWiredOutputs = [...used[id]].sort((a, b) => a - b).join(",");
+  }
+}
+
+if (!app._pixLoadVideoWiredPatched) {
+  app._pixLoadVideoWiredPatched = true;
+  const _orig_fn = app.graphToPrompt;
+  const orig = (...a) => _orig_fn.apply(app, a);
+  app.graphToPrompt = async function (...args) {
+    const result = await orig(...args);
+    try {
+      injectWiredOutputs(result);
+    } catch (e) {
+      console.warn("[Load Video] wired-outputs inject failed", e);
+    }
+    return result;
+  };
+}

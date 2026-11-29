@@ -32,6 +32,9 @@ from ._save_helpers import (
     run_time_text,
 )
 from ._video_input_helpers import resolve_sources
+from ._core_video import is_file_video, save_core_video, video_dimensions
+
+import comfy.model_management
 
 # Honour ComfyUI's global --disable-metadata flag (same as SaveImage). Wrapped so
 # the node still imports on a build that lacks it.
@@ -88,9 +91,14 @@ class PixaromaSaveMp4:
         "in the console.\n\n"
         "A video wired into the video input keeps its own frame rate, so it "
         "comes out the same length it went in and its sound stays in step; the "
-        "fps setting applies to video_frames only. It is decoded and encoded "
-        "again, so re-saving one costs a little quality, and a long clip is "
-        "held in memory while it is read. Feeding frames avoids both.\n\n"
+        "fps setting applies to video_frames only. A video read from a file "
+        "(ComfyUI's Load Video, Video Slice, or Load Video Pixaroma's video "
+        "output) is saved the same way ComfyUI's own Save Video does it: an "
+        "untouched clip is copied without re-encoding (instant, no quality "
+        "loss), a trimmed one is re-encoded frame by frame without holding it "
+        "in memory. Wiring the audio input, audio_fade_ms or trim_to_audio "
+        "switches back to decoding the whole video and encoding it again, "
+        "which is slower.\n\n"
         "Frames stream straight to ffmpeg's stdin (no temp PNG files); audio "
         "is muxed in as AAC 192k. Pairs with AudioReact Pixaroma but works "
         "with any source that produces frames + AUDIO.\n\n"
@@ -190,65 +198,11 @@ class PixaromaSaveMp4:
         note_run_start()
         return False
 
-    # Every parameter carries a default, INCLUDING the ones that are still
-    # `required` in INPUT_TYPES, purely so the positional order never changes:
-    # video_frames has to be defaultable now that it is optional, and Python
-    # forbids a defaulted parameter before a bare one. ComfyUI calls this with
-    # **kwargs and always sends the required fields, so the defaults here are
-    # only ever reached by a direct call (the harnesses in D:\Claude Tests call
-    # it positionally, and keeping the order lets them go on doing so).
-    def save(self, video_frames=None, fps=24.0, filename_prefix="Video",
-             save_mode="save", trim_to_audio=False,
-             audio_fade_ms=0, audio=None, video=None,
-             prompt=None, extra_pnginfo=None, unique_id=None, CivitaiMeta=""):
-        # %run_time%: read FIRST, the moment this node starts on the run (the
-        # encode that follows is not part of it)
-        run_time = run_time_text()
-        crf = self._CRF
-        pix_fmt = self._PIX_FMT
-        fps_int = max(1, int(round(float(fps))))
-
-        # Two inputs, because ComfyUI has two unrelated things called a video on
-        # the wire and a node offering only one of them cannot be connected by
-        # half its users (first-last-frame.md #1). Resolved BEFORE anything
-        # claims a file, so a refusal here cannot orphan a 0-byte mp4, exactly
-        # like the frame validation below (pattern #14).
-        #
-        # The whole access sits inside the resolver rather than being poked at
-        # here: `video` is OPTIONAL and therefore NOT type-guaranteed - an
-        # any-type passthrough can deliver a list, a tensor or a string - and
-        # pattern #13 was earned by a guard that lived OUTSIDE its try and
-        # crashed the run after the output file had been claimed.
-        frames, video_audio, video_fps, source_note = resolve_sources(
-            video_frames, video, "Save Mp4",
-        )
-        if source_note:
-            print(source_note)
-        # A wired video knows its own frame rate, and it MUST win over the fps
-        # widget. That widget is for the frames path, where a batch of images
-        # has no rate of its own; applying it to a video re-times the clip.
-        # MEASURED before this: a 30fps 3.02s source came out 3.75s at the
-        # default 24, so the picture ran slow while the audio - which is not
-        # resampled - stayed 3.02s and no longer lined up. Nothing errored.
-        if video_fps is not None:
-            if abs(float(video_fps) - float(fps)) > 0.001:
-                print("[Pixaroma] Save Mp4 - using the video's own %g fps "
-                      "instead of the fps widget's %g, so it keeps its "
-                      "timing." % (float(video_fps), float(fps)))
-            fps_int = max(1, int(round(float(video_fps))))
-        # A wired `audio` input wins over the sound that came in with a video:
-        # it is the more specific thing the user asked for, and it is how they
-        # replace a clip's sound track.
-        if audio is None and video_audio is not None:
-            audio = video_audio
-
-        # Empty batch, wrong channel count and odd dimensions all refuse here,
-        # BEFORE anything claims a file, so a refusal cannot orphan a 0-byte mp4
-        # (pattern #14). Shared with Save Video Pixaroma so the two cannot drift.
-        n_frames, H, W = validate_rgb_frames(frames, "Save Mp4", pix_fmt)
-
-        ffmpeg_path = _resolve_ffmpeg("Save Mp4")
-
+    def _claim_output(self, filename_prefix, save_mode, run_time, W, H):
+        """Pick and atomically claim the output file. Returns
+        (out_path, out_filename, subfolder, file_type). Shared by the frames
+        route and the fast core-video route so the two name files the same
+        way. Moved here verbatim from save()."""
         # Resolve subfolder + base filename via folder_paths (handles
         # filename_prefix that contains a subfolder like "videos/clip"); use
         # our own counter scan because Comfy's built-in one assumes the
@@ -311,6 +265,159 @@ class PixaromaSaveMp4:
             start=scan,
             label="Save Mp4",
         )
+        return out_path, out_filename, subfolder, file_type
+
+    def _try_fast_video_save(self, video, filename_prefix, save_mode, run_time,
+                             audio, audio_fade_ms, trim_to_audio,
+                             prompt, extra_pnginfo, unique_id, CivitaiMeta):
+        """The FAST route for a file-backed VIDEO: hand it to core's own
+        save_to, exactly as core's Save Video does. Returns the node's result,
+        or None to send the caller down the old frames route.
+
+        Why: the old route ran get_components(), which decodes the whole clip
+        into a float32 batch in RAM (gigabytes for a 1080p clip) and then
+        converts every frame back to bytes for ffmpeg. MEASURED on a 25 s 1080p
+        clip: 27 s here against 0.15 s for core's Save Video (untrimmed: core
+        copies the packets), and 16.5 s against 12.8 s after a Video Slice
+        (core re-encodes frame by frame without the RAM batch).
+
+        Not used when something on this node would change the result in a way
+        save_to cannot: a wired `audio` (replaces the sound), audio_fade_ms,
+        trim_to_audio. Those keep the old route, and the console says why.
+        """
+        blockers = []
+        if audio is not None:
+            blockers.append("the audio input is wired")
+        if int(audio_fade_ms or 0) > 0:
+            blockers.append("audio_fade_ms is on")
+        if trim_to_audio:
+            blockers.append("trim_to_audio is on")
+        if not is_file_video(video):
+            # A frame-backed video already has its frames in memory: our own
+            # ffmpeg pipe is the faster encoder for it, nothing to say.
+            return None
+        if blockers:
+            print("[Pixaroma] Save Mp4 - %s, so the video is decoded and "
+                  "re-encoded (slow route). Unwire / turn those off to save it "
+                  "as fast as core's Save Video." % ", ".join(blockers))
+            return None
+
+        dims = video_dimensions(video) or (0, 0)
+        W, H = dims
+        metadata = None
+        if not bool(getattr(_comfy_cli_args, "disable_metadata", False)):
+            metadata = build_video_meta_tags(
+                prompt, extra_pnginfo,
+                civitai_prompt=civitai_video_prompt(
+                    CivitaiMeta, prompt, unique_id, W, H, "Save Mp4")) or None
+
+        out_path, out_filename, subfolder, file_type = self._claim_output(
+            filename_prefix, save_mode, run_time, W, H)
+        try:
+            save_core_video(video, out_path, metadata)
+            if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                raise RuntimeError("nothing was written")
+        except Exception as e:
+            # Free the claimed name so the old route gets the same counter.
+            try:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+            except OSError:
+                pass
+            if isinstance(e, comfy.model_management.InterruptProcessingException):
+                raise
+            print(f"[Pixaroma] Save Mp4 - the fast route could not save this "
+                  f"video ({e}); falling back to decode + re-encode.")
+            return None
+
+        if save_mode == "preview":
+            print(f"[Pixaroma] Save Mp4 [fast] - preview written to temp/ "
+                  f"(auto-cleared on restart): {out_path}")
+        else:
+            print(f"[Pixaroma] Save Mp4 [fast] - saved {out_path}")
+        entry = {
+            "filename": out_filename,
+            "subfolder": subfolder,
+            "type": file_type,
+            "format": "video/mp4",
+        }
+        return {"ui": {"images": [entry], "pixaroma_videos": [entry]}}
+
+    # Every parameter carries a default, INCLUDING the ones that are still
+    # `required` in INPUT_TYPES, purely so the positional order never changes:
+    # video_frames has to be defaultable now that it is optional, and Python
+    # forbids a defaulted parameter before a bare one. ComfyUI calls this with
+    # **kwargs and always sends the required fields, so the defaults here are
+    # only ever reached by a direct call (the harnesses in D:\Claude Tests call
+    # it positionally, and keeping the order lets them go on doing so).
+    def save(self, video_frames=None, fps=24.0, filename_prefix="Video",
+             save_mode="save", trim_to_audio=False,
+             audio_fade_ms=0, audio=None, video=None,
+             prompt=None, extra_pnginfo=None, unique_id=None, CivitaiMeta=""):
+        # %run_time%: read FIRST, the moment this node starts on the run (the
+        # encode that follows is not part of it)
+        run_time = run_time_text()
+        crf = self._CRF
+        pix_fmt = self._PIX_FMT
+        fps_int = max(1, int(round(float(fps))))
+
+        # FAST route first: a file-backed VIDEO (core Load Video, Video Slice,
+        # Load Video Pixaroma's `video` output) is saved by core's own save_to -
+        # copied when untouched, streamed frame by frame when trimmed - instead
+        # of being decoded into RAM below. Falls through on anything it cannot
+        # do. video_frames wins when both are wired, as before.
+        if video_frames is None and video is not None:
+            fast = self._try_fast_video_save(
+                video, filename_prefix, save_mode, run_time,
+                audio, audio_fade_ms, trim_to_audio,
+                prompt, extra_pnginfo, unique_id, CivitaiMeta,
+            )
+            if fast is not None:
+                return fast
+
+        # Two inputs, because ComfyUI has two unrelated things called a video on
+        # the wire and a node offering only one of them cannot be connected by
+        # half its users (first-last-frame.md #1). Resolved BEFORE anything
+        # claims a file, so a refusal here cannot orphan a 0-byte mp4, exactly
+        # like the frame validation below (pattern #14).
+        #
+        # The whole access sits inside the resolver rather than being poked at
+        # here: `video` is OPTIONAL and therefore NOT type-guaranteed - an
+        # any-type passthrough can deliver a list, a tensor or a string - and
+        # pattern #13 was earned by a guard that lived OUTSIDE its try and
+        # crashed the run after the output file had been claimed.
+        frames, video_audio, video_fps, source_note = resolve_sources(
+            video_frames, video, "Save Mp4",
+        )
+        if source_note:
+            print(source_note)
+        # A wired video knows its own frame rate, and it MUST win over the fps
+        # widget. That widget is for the frames path, where a batch of images
+        # has no rate of its own; applying it to a video re-times the clip.
+        # MEASURED before this: a 30fps 3.02s source came out 3.75s at the
+        # default 24, so the picture ran slow while the audio - which is not
+        # resampled - stayed 3.02s and no longer lined up. Nothing errored.
+        if video_fps is not None:
+            if abs(float(video_fps) - float(fps)) > 0.001:
+                print("[Pixaroma] Save Mp4 - using the video's own %g fps "
+                      "instead of the fps widget's %g, so it keeps its "
+                      "timing." % (float(video_fps), float(fps)))
+            fps_int = max(1, int(round(float(video_fps))))
+        # A wired `audio` input wins over the sound that came in with a video:
+        # it is the more specific thing the user asked for, and it is how they
+        # replace a clip's sound track.
+        if audio is None and video_audio is not None:
+            audio = video_audio
+
+        # Empty batch, wrong channel count and odd dimensions all refuse here,
+        # BEFORE anything claims a file, so a refusal cannot orphan a 0-byte mp4
+        # (pattern #14). Shared with Save Video Pixaroma so the two cannot drift.
+        n_frames, H, W = validate_rgb_frames(frames, "Save Mp4", pix_fmt)
+
+        ffmpeg_path = _resolve_ffmpeg("Save Mp4")
+
+        out_path, out_filename, subfolder, file_type = self._claim_output(
+            filename_prefix, save_mode, run_time, W, H)
 
         # If audio is supplied, write it to a temp wav alongside so ffmpeg can
         # mux both inputs in a single pass.
